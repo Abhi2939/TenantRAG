@@ -7,6 +7,8 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -45,7 +47,21 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
+	backendURL := os.Getenv("BACKEND_URL")
+	if backendURL == "" {
+		backendURL = "http://localhost:8000"
+	}
+
+	target, err := url.Parse(backendURL)
+	if err != nil {
+		log.Fatalf("bad BACKEND_URL: %v", err)
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(target)
+
 	mux.HandleFunc("GET /health", health)
+	mux.Handle("POST /query", proxy)
+	mux.Handle("POST /ingest", proxy)
 
 	port := os.Getenv("PORT")
 	if port == "" {
