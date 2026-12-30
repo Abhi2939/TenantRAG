@@ -83,6 +83,9 @@ func main() {
 
 	proxy := httputil.NewSingleHostReverseProxy(target)
 
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	proxy.Transport = transport
+
 	mux.HandleFunc("GET /health", health)
 	mux.Handle("POST /query", proxy)
 	mux.Handle("POST /ingest", proxy)
