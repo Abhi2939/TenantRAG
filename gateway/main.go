@@ -13,6 +13,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	"crypto/rand"
+	"encoding/hex"
 )
 
 func health(w http.ResponseWriter, r *http.Request) {
@@ -25,6 +27,26 @@ func health(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func newID() string {
+	b := make([]byte,8)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func requestID(next http.Handler) http.Handler {
+
+	return http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+
+		id := newID()
+
+		r.Header.Set("X-Request-ID",id)
+		w.Header().Set("X-Request-ID",id)
+
+		next.ServeHTTP(w,r)
+	})
+
+}
+
 func logging(next http.Handler) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +57,9 @@ func logging(next http.Handler) http.Handler {
 		slog.Info("request",
 			"method", r.Method,
 			"path", r.URL.Path,
+			"request-id", r.Header.Get("X-Request-ID"),
 			"duration_us", time.Since(start).Microseconds(),
+			
 		)
 	})
 }
@@ -71,7 +95,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           logging(mux),
+		Handler:           requestID(logging(mux)),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
