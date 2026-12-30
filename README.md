@@ -17,23 +17,23 @@ The goal is a measurable claim, not a buzzword stack: one base model serving man
   <img alt="TenantRAG architecture" src="docs/architecture.svg">
 </picture>
 
-Solid boxes are built in Phases 1 and 2; dashed boxes are planned for Phases 3 to 5. Phase 2 adds API-key auth inside the FastAPI app itself (a dependency that resolves the key to a `tenant_id`); a separate gateway comes in Phase 5.
+Solid boxes are built; dashed boxes are planned for Phases 3 to 5. API-key auth lives inside the FastAPI app (a dependency that resolves the key to a `tenant_id`). A small Go gateway now sits in front of FastAPI and handles request IDs, request logging and upstream timeouts; rate limits, edge checks and usage counters are added to it later (see [Gateway](#gateway-go)).
 
 **Flows**
-- **Query:** the API resolves the API key to `tenant_id` -> query service retrieves tenant-filtered chunks -> model server answers with that tenant's adapter.
-- **Ingest:** upload stored -> job queued -> worker chunks and embeds -> vectors written with `tenant_id`.
+- **Query:** the gateway tags the request with an ID and proxies it -> the API resolves the API key to `tenant_id` -> query service retrieves tenant-filtered chunks -> model server answers with that tenant's adapter.
+- **Ingest:** gateway proxies the upload -> upload stored -> job queued -> worker chunks and embeds -> vectors written with `tenant_id`.
 - **Training:** job queued -> worker trains a LoRA adapter -> stored in the object store -> version registered in Postgres -> model server loads it on demand.
 
-**What exists now:** Client -> FastAPI (API-key auth) -> tenant-scoped pgvector (row-level security) -> LLM.
+**What exists now:** Client -> Go gateway (request ID, logging, timeout) -> FastAPI (API-key auth) -> tenant-scoped pgvector (row-level security) -> LLM.
 
-**Live demo:** `https://tenantrag.onrender.com/docs` (free instance: sleeps after 15 minutes idle, first request takes about a minute to wake). Since Phase 2 the demo runs with authentication: `/ingest` and `/query` need an API key, and only `/health` is public. Keys are issued by the project owner.
+**Live demo:** `https://tenantrag.onrender.com/docs` (free instance: sleeps after 15 minutes idle, first request takes about a minute to wake). Since Phase 2 the demo runs with authentication: `/ingest` and `/query` need an API key, and only `/health` is public. Keys are issued by the project owner. The live demo is not deployed behind the gateway yet; the gateway runs locally.
 
 ## Key design decisions
 
 1. **Tenant isolation:** one shared collection with a `tenant_id` filter enforced in a single data-access layer, plus Postgres row-level security as a second layer. Cross-tenant leak tests are written early. Details in [Multi-tenancy](#multi-tenancy).
 2. **One base model, many LoRA adapters** via vLLM multi-LoRA serving, instead of one model per tenant.
 3. **Training jobs are asynchronous and idempotent**, modeled as a state machine (queued, running, succeeded/failed).
-4. **Rate limits and usage counters** live at the gateway.
+4. **Rate limits and usage counters** live at the gateway (the gateway exists; these are planned).
 5. **Model server and training worker sit behind interfaces**, so development can use a small model or hosted API.
 
 ## Phases
@@ -45,6 +45,7 @@ Solid boxes are built in Phases 1 and 2; dashed boxes are planned for Phases 3 t
 | 3 | Async ingestion: Redis queue, workers, basic observability | Planned |
 | 4 | Per-tenant LoRA fine-tuning: manual run first, then pipeline; RAG vs RAG + adapter | Planned |
 | 5 | Serving and scale: multi-LoRA serving, rate limits, caching, load testing, write-up | Planned |
+| Gateway (Go) | Part 1: `/health`, reverse proxy to `/ingest` and `/query`, request IDs, logging, upstream timeouts. Part 2: edge checks, rate limit, usage counters | Part 1 done (local); part 2 planned |
 
 ### Phase 1 checklist
 - [x] Skeleton: FastAPI app, `/health`
@@ -64,10 +65,16 @@ Solid boxes are built in Phases 1 and 2; dashed boxes are planned for Phases 3 t
 - [x] Per-tenant eval: `default` tenant matches the Phase 1 baseline
 - [x] Deploy: migrations out of app startup, restricted role on Supabase, leak tests passing against the deployed database, keys working on the live URL
 
+### Gateway checklist
+- [x] Milestone 1: `GET /health`, port from `PORT`, JSON request logging (method, path, duration), graceful shutdown on Ctrl+C or SIGTERM
+- [x] Milestone 2: reverse proxy for `POST /query` and `POST /ingest` to `BACKEND_URL`, a request ID on every request (forwarded to FastAPI, returned in the response, logged), upstream response timeout (504 on timeout, 502 on other upstream errors)
+- [ ] Part 2 (after Phase 4): edge checks, per-tenant rate limit, usage counters, deploy behind Render
+
 ## Stack
 
 | Concern | Choice |
 |---|---|
+| Gateway | Go standard library: `net/http`, `httputil.ReverseProxy`, `log/slog` |
 | API | FastAPI (Python) |
 | Vector store + metadata | Postgres + pgvector |
 | Auth | API keys (SHA-256 hash stored), FastAPI dependency |
@@ -129,7 +136,31 @@ Ingest one file at a time; ingesting the same file twice duplicates its chunks a
 
 The app only runs migrations at startup when `ADMIN_DATABASE_URL` is set (local convenience). In production that variable is never set, and migrations run as a separate step with `python -m scripts.migrate`.
 
-The full-stack `docker compose up --build` path from Phase 1 has not been updated for the Phase 2 environment variables yet.
+The full-stack `docker compose up --build` path from Phase 1 has not been updated for the Phase 2 environment variables yet. The gateway is not part of Docker Compose yet.
+
+## Gateway (Go)
+
+A small Go service in `gateway/` (own `go.mod`, standard library only) that sits in front of FastAPI. Run it in a second terminal while the API is running:
+
+```bash
+cd gateway
+go run .                                   # listens on :8080, proxies to http://localhost:8000
+# PORT=9000 BACKEND_URL=http://localhost:8000 go run .   (PowerShell: $env:PORT = "9000")
+curl localhost:8080/health                 # {"status":"ok"}  answered by the gateway itself
+curl -i -H "Authorization: Bearer trag_..." -H "Content-Type: application/json" \
+     -d '{"question": "What is the default health check path?"}' localhost:8080/query
+```
+
+What it does today:
+- **Routes:** `GET /health` is answered by the gateway; `POST /query` and `POST /ingest` are proxied to `BACKEND_URL` (reverse proxy: the client never chooses the backend). Authentication stays in FastAPI; the gateway forwards the `Authorization` header untouched.
+- **Request IDs:** every request gets a fresh random ID in `X-Request-ID`, even if the client sent one, so clients cannot spoof it. The ID is forwarded to FastAPI, returned in the response header and included in every log line (`request_id`).
+- **Logging:** one JSON line per request (method, path, request ID, duration), including 404 and 405, because the middleware wraps the whole router. Middleware order is `requestID(logging(mux))`.
+- **Timeouts:** the proxy waits at most 60 seconds for the backend's response headers (sized for Render's roughly one-minute cold start). A timeout returns 504; any other upstream failure (for example connection refused) returns 502. Both are logged with the request ID.
+- **Shutdown:** on Ctrl+C or SIGTERM the server stops accepting connections and lets in-flight requests finish (up to 10 seconds).
+
+Planned (part 2): edge checks, a per-tenant rate limit, usage counters. The planned request order is logging, edge checks, rate limit, proxy.
+
+Not covered yet: the gateway has no automated tests, and it has not been deployed. When deploying it in front of Render, the proxy must set the `Host` header to the backend's host.
 
 ## Tests
 
@@ -154,6 +185,9 @@ app/
   ingest.py      # load, chunk, embed, store (tenant-scoped)
   retrieve.py    # tenant-scoped vector search, single entry point
   generate.py    # prompt + LLM call
+gateway/
+  main.go        # Go reverse proxy: /health, request IDs, logging, timeouts, graceful shutdown
+  go.mod
 scripts/
   create_tenant.py    # create a tenant and issue an API key (owner connection, run by hand)
   setup_app_role.py   # run the migration, create the restricted role and its grants
@@ -185,6 +219,11 @@ tests/           # test_keys.py, test_auth.py, test_leaks.py, ...
 | Auth failures | One identical 401 for every failure | A caller cannot distinguish a wrong key from a revoked one |
 | Migrations | A separate step run as the owner, not at app startup | The live app connects as the restricted role, which cannot alter tables, and the owner login never needs to exist in the running service |
 | Production secrets | Production URLs only in Render's environment, entered into a terminal through a hidden prompt for one-off work | Keeps database passwords out of `.env`, shell history and the repo |
+| Gateway language | Go, standard library only | Learning goal, and it is the stack used for backend work at CoE DSAI; `net/http` and `httputil` cover a reverse proxy |
+| Gateway role | Reverse proxy; auth stays in FastAPI | One place decides who a caller is; the gateway handles cross-cutting concerns (IDs, logs, timeouts, later rate limits) |
+| Request IDs | Always generated by the gateway, never trusted from the client | A client cannot forge or reuse an ID to confuse the logs |
+| Middleware scope | Wrap the whole router, not individual routes | Logs 404 and 405 too; wrapping per route logged 1 of 3 test requests |
+| Upstream timeout | `ResponseHeaderTimeout` of 60 s on a cloned default transport; 504 on timeout, 502 otherwise | A hung backend must not hold connections forever; 60 s covers a Render cold start; cloning keeps the default dial timeouts and connection pooling |
 
 ## Evaluation
 
@@ -234,6 +273,7 @@ Caveats:
 - Disk is ephemeral, so keep vectors in managed Postgres.
 - Free databases are limited and may expire; do not treat the deployed copy as permanent storage.
 - The service runs from the Dockerfile and connects to a managed Supabase Postgres (pgvector) instance through its connection pooler. Config comes from Render environment variables (`DATABASE_URL`, `GROQ_API_KEY`); the app listens on Render's `PORT`.
+- The gateway is not deployed. Render's free web services spin down after 15 minutes idle, so a gateway in front of a sleeping API needs the 60 second upstream timeout above.
 - Keep production database URLs only in Render's environment variables, never in a local `.env`. Running Phase 2 migrations against the shared database breaks a deployed Phase 1 `/ingest`, because the old code does not send a `tenant_id`.
 
 **Phase 2 deployment procedure**
