@@ -2,6 +2,8 @@
 
 A multi-tenant RAG platform where each tenant uploads documents and queries them, can optionally fine-tune its own LoRA adapter, and is served from a shared base model. Built as a personal project to learn system design: multi-tenancy, queues and workers, fine-tuning, and model serving.
 
+**Live demo:** [https://tenantrag.onrender.com/docs](https://tenantrag.onrender.com/docs) (Swagger UI; free instance, so the first request after idle takes about a minute). `/ingest` and `/query` need an API key; see [Architecture](#architecture-target).
+
 ## Why this project
 
 - **ML:** embeddings, retrieval, LoRA fine-tuning, evaluation
@@ -26,7 +28,7 @@ Solid boxes are built; dashed boxes are planned for Phases 3 to 5. API-key auth 
 
 **What exists now:** Client -> Go gateway (request ID, logging, timeout) -> FastAPI (API-key auth) -> tenant-scoped pgvector (row-level security) -> LLM.
 
-**Live demo:** `https://tenantrag.onrender.com/docs` (free instance: sleeps after 15 minutes idle, first request takes about a minute to wake). Since Phase 2 the demo runs with authentication: `/ingest` and `/query` need an API key, and only `/health` is public. Keys are issued by the project owner. The live demo is not deployed behind the gateway yet; the gateway runs locally.
+**Live demo:** [https://tenantrag.onrender.com/docs](https://tenantrag.onrender.com/docs) (free instance: sleeps after 15 minutes idle, first request takes about a minute to wake). Since Phase 2 the demo runs with authentication: `/ingest` and `/query` need an API key, and only `/health` is public. Keys are issued by the project owner. The live demo is not deployed behind the gateway yet; the gateway runs locally.
 
 ## Key design decisions
 
