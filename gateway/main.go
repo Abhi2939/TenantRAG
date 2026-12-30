@@ -15,6 +15,7 @@ import (
 	"time"
 	"crypto/rand"
 	"encoding/hex"
+	"net"
 )
 
 func health(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +85,24 @@ func main() {
 	proxy := httputil.NewSingleHostReverseProxy(target)
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 60 * time.Second
 	proxy.Transport = transport
+
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		status := http.StatusBadGateway
+
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			status = http.StatusGatewayTimeout
+		}
+
+		slog.Error("upstream error",
+			"request_id", r.Header.Get("X-Request-ID"),
+			"error", err.Error(),
+			"status", status,
+		)
+		http.Error(w, "upstream error", status)
+	}
 
 	mux.HandleFunc("GET /health", health)
 	mux.Handle("POST /query", proxy)
