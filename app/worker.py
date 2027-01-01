@@ -1,7 +1,9 @@
 """Process one ingestion job."""
 import logging
+import signal
 
-from app.db import claim_job, fail_job, finish_job, tenant_connection
+from app.db import claim_job, close_pool,fail_job, finish_job, tenant_connection
+from app.jobqueue import dequeue_job
 from app.ingest import load_text, prepare_chunks, store_document
 
 log = logging.getLogger("worker")
@@ -26,3 +28,35 @@ def process_job(tenant_id: int, job_id: int) -> None:
     except Exception as e:
         log.exception("job %s failed", job_id)
         fail_job(tenant_id, job_id, f"{type(e).__name__}: {e}")
+
+_running = True
+
+
+def _stop(signum, frame) -> None:
+    global _running
+    _running = False
+    log.info("stop requested: finishing the current job, then exiting")
+
+
+def run() -> None:
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    log.info("worker started, waiting for jobs")
+    while _running:
+        msg = dequeue_job(timeout=5)
+        if msg is None:
+            continue
+        tenant_id, job_id = msg
+        try:
+            process_job(tenant_id, job_id)
+        except Exception:
+            # Never let one bad job kill the worker. A job stuck in 'running'
+            # is picked up later by the lease check.
+            log.exception("unexpected error on job %s", job_id)
+    close_pool()
+    log.info("worker stopped")
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    run()
