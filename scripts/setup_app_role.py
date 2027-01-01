@@ -7,6 +7,7 @@ Uses ADMIN_DATABASE_URL (falls back to DATABASE_URL).
 """
 import getpass
 import sys
+import os
 
 from psycopg import sql
 
@@ -14,7 +15,9 @@ from app.db import APP_ROLE, admin_connection, init_db
 
 
 def main() -> None:
-    password = getpass.getpass(f"Password for role {APP_ROLE}: ")
+    password = os.environ.get("APP_ROLE_PASSWORD") or getpass.getpass(
+        f"Password for role {APP_ROLE}: "
+    )
     if len(password) < 12:
         sys.exit("Use at least 12 characters (letters and digits keep the URL simple).")
 
