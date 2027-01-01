@@ -17,6 +17,22 @@ services:
       timeout: 3s
       retries: 10
 
+  # One-shot job: runs the migration and creates the restricted role, then exits.
+  setup:
+    build: .
+    command: python -m scripts.setup_app_role
+    env_file:
+      - .env            # provides GROQ_API_KEY and any other settings
+    environment:
+      # Local db only. These override anything in .env (which may point at Supabase).
+      DATABASE_URL: postgresql://tenantrag:tenantrag@db:5432/tenantrag
+      ADMIN_DATABASE_URL: postgresql://tenantrag:tenantrag@db:5432/tenantrag
+      APP_ROLE_PASSWORD: ${APP_ROLE_PASSWORD:-localdevpass123}   # local dev only
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
   api:
     build: .
     ports:
@@ -24,9 +40,10 @@ services:
     env_file:
       - .env            # provides GROQ_API_KEY and any other settings
     environment:
-      # Overrides any DATABASE_URL in .env (which may point at Supabase) so the
-      # container talks to the db service above.
-      DATABASE_URL: postgresql://tenantrag:tenantrag@db:5432/tenantrag
+      # Restricted role, so row-level security applies.
+      DATABASE_URL: postgresql://tenantrag_app:${APP_ROLE_PASSWORD:-localdevpass123}@db:5432/tenantrag
+      # Empty = no startup migration; the setup service does it.
+      ADMIN_DATABASE_URL: ""
     volumes:
       # Keep the downloaded embedding model between rebuilds.
       # If your embed.py caches elsewhere, adjust this path.
@@ -34,6 +51,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      setup:
+        condition: service_completed_successfully
 
 volumes:
   pgdata:
