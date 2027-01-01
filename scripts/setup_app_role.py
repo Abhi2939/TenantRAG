@@ -2,12 +2,13 @@
 
     python -m scripts.setup_app_role
 
-Prompts for the role's password (not echoed). Runs the migration first.
+Prompts for the role's password (not echoed), unless APP_ROLE_PASSWORD is set.
+Runs the migration first.
 Uses ADMIN_DATABASE_URL (falls back to DATABASE_URL).
 """
 import getpass
-import sys
 import os
+import sys
 
 from psycopg import sql
 
@@ -37,6 +38,9 @@ def main() -> None:
         conn.execute(
             sql.SQL("GRANT USAGE, SELECT ON SEQUENCE documents_id_seq, chunks_id_seq TO {}").format(role)
         )
+        # Phase 3: jobs. UPDATE is needed because the worker changes a job's status.
+        conn.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON jobs TO {}").format(role))
+        conn.execute(sql.SQL("GRANT USAGE, SELECT ON SEQUENCE jobs_id_seq TO {}").format(role))
         conn.execute(sql.SQL("GRANT SELECT (key_hash, tenant_id, revoked_at) ON api_keys TO {}").format(role))
 
         # Where does the vector type live? (public locally, often `extensions` on Supabase)
