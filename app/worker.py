@@ -1,10 +1,13 @@
-"""Process one ingestion job."""
+"""Process ingestion jobs from the queue."""
 import logging
 import signal
+import time
 
-from app.db import claim_job, close_pool,fail_job, finish_job, tenant_connection
-from app.jobqueue import dequeue_job
+import redis
+
+from app.db import claim_job, close_pool, fail_job, finish_job, tenant_connection
 from app.ingest import load_text, prepare_chunks, store_document
+from app.jobqueue import dequeue_job
 
 log = logging.getLogger("worker")
 
@@ -29,6 +32,7 @@ def process_job(tenant_id: int, job_id: int) -> None:
         log.exception("job %s failed", job_id)
         fail_job(tenant_id, job_id, f"{type(e).__name__}: {e}")
 
+
 _running = True
 
 
@@ -43,7 +47,12 @@ def run() -> None:
     signal.signal(signal.SIGTERM, _stop)
     log.info("worker started, waiting for jobs")
     while _running:
-        msg = dequeue_job(timeout=5)
+        try:
+            msg = dequeue_job(timeout=5)
+        except redis.RedisError:
+            log.exception("redis unavailable, retrying in 2 seconds")
+            time.sleep(2)
+            continue
         if msg is None:
             continue
         tenant_id, job_id = msg
