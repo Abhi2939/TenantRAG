@@ -301,6 +301,6 @@ Caveats:
 3. Create production keys with `python -m scripts.create_tenant`.
 4. Deploy the new code while Render still uses the owner login (the code works with it) and check the live URL.
 5. Point Render's `DATABASE_URL` at the restricted role through the pooler (the pooler username includes the project reference). Never set `ADMIN_DATABASE_URL` on Render.
-6. Run the leak tests against the deployed database with `LEAK_TESTS_ALLOW_REMOTE=1`, then close the terminal so the secrets leave its environment.
+6. Run the leak tests against the deployed database with `LEAK_TESTS_ALLOW_REMOTE=1`, then close the terminal so the secrets leave its environment. 
 
 If a step goes wrong, point Render back at the previous login and redeploy the previous commit; the Phase 1 schema can be restored by disabling RLS, dropping both `tenant_id` columns and the `api_keys` and `tenants` tables (the documents and chunks stay).
