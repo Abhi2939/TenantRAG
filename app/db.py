@@ -201,6 +201,33 @@ def get_tenant_id_by_name(name: str) -> int | None:
         row = conn.execute("SELECT id FROM tenants WHERE name = %s", (name,)).fetchone()
     return row[0] if row else None
 
+def create_job(tenant_id: int, filename: str, file_bytes: bytes) -> int:
+    """Insert a queued job for this tenant and return its id."""
+    with tenant_connection(tenant_id) as conn:
+        row = conn.execute(
+            "INSERT INTO jobs (tenant_id, filename, file_bytes) VALUES (%s, %s, %s) RETURNING id",
+            (tenant_id, filename, file_bytes),
+        ).fetchone()
+    return row[0]
+
+
+_JOB_COLUMNS = (
+    "id", "status", "filename", "error", "chunk_count",
+    "document_id", "created_at", "finished_at",
+)
+
+
+def get_job(tenant_id: int, job_id: int) -> dict | None:
+    """Status of one job, or None if it does not exist FOR THIS TENANT."""
+    with tenant_connection(tenant_id) as conn:
+        row = conn.execute(
+            f"SELECT {', '.join(_JOB_COLUMNS)} FROM jobs WHERE id = %s",
+            (job_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return dict(zip(_JOB_COLUMNS, row))
+
 
 def close_pool() -> None:
     global _pool
