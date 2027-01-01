@@ -41,7 +41,7 @@ API-key auth lives inside the FastAPI app (a dependency that resolves the key to
 |---|---|---|
 | 1 | Single-tenant RAG: `/ingest`, `/query`, eval set, Docker, Render deploy | Complete |
 | 2 | Multi-tenancy: API-key auth, tenant-scoped data, row-level security, isolation tests | Complete (deployed) |
-| 3 | Async ingestion: `jobs` table, Redis queue, worker, `GET /jobs/{id}` | Core done and tested locally; reliability work in progress (see [phase3.md](phase3.md)) |
+| 3 | Async ingestion: `jobs` table, Redis queue, worker, `GET /jobs/{id}` | Core done and tested locally; reliability work in progress (see [Asynchronous ingestion](#asynchronous-ingestion)) |
 | Gateway (Go) | Part 1: `/health`, reverse proxy, request IDs, logging, timeouts. Part 2: edge checks, shared secret, rate limiting, tests, Docker | Part 1 done (local); part 2 planned |
 | 4 | Retrieval quality: larger eval corpus, hybrid search, source citations, CI eval gate | Planned |
 | 5 | Proof and packaging: deletion test, isolation write-up, load test, demo video | Planned |
@@ -68,7 +68,7 @@ Target finish: 29 January 2027.
 
 ### Phase 3 checklist
 - [x] Full-stack `docker compose up --build` works with the restricted role (one-shot `setup` service) and Redis
-- [x] Design: job states, `jobs` table, file storage, failure handling ([phase3.md](phase3.md))
+- [x] Design: job states, `jobs` table, file storage, failure handling (see [Asynchronous ingestion](#asynchronous-ingestion))
 - [x] `jobs` table with row-level security and grants for the restricted role
 - [x] Job helpers in `db.py`: `create_job`, `get_job`, atomic `claim_job`, `finish_job`, `fail_job`
 - [x] Ingest split into `prepare_chunks` (no database) and `store_document` (one transaction)
@@ -256,7 +256,6 @@ data/docs/       # eval corpus (Harbor docs)
 docs/            # architecture diagram
 tests/           # test_keys.py, test_auth.py, test_chunking.py, test_prompt.py, test_leaks.py
 docker-compose.yml  # db, redis, one-shot setup (migration + restricted role), api
-phase3.md        # design for async ingestion
 ```
 
 ## Decisions log
@@ -293,7 +292,6 @@ phase3.md        # design for async ingestion
 | Job write | Document, chunks and the `succeeded` update in one transaction | A killed worker leaves nothing behind, so a retry cannot duplicate chunks |
 | Slow work | Load and embed before opening the write transaction | No database connection is held while embedding |
 | Dead workers (planned) | A job `running` longer than a limit goes back to `queued`; `failed` after 3 attempts | A crashed worker never finishes its job |
-| Scope | Per-tenant fine-tuning and model serving dropped from this project | The remaining scope (isolation, reliable ingestion, gateway, measured retrieval, load test) carries the project's claims |
 
 ## Evaluation
 
@@ -334,7 +332,7 @@ Caveats:
 
 ## Future work
 
-Out of scope for this project, deliberately: per-tenant model adapters and fine-tuning, streaming responses, provider fallback in the gateway, distributed tracing, per-tenant usage counters and a `/usage` endpoint, a Redis token-bucket rate limiter, a reranker, guardrails, and an object store for uploads. The design leaves room for them (the generation step sits behind one function, the queue carries only IDs, the gateway is a separate service), but none is built or claimed.
+Out of scope for this project, deliberately: streaming responses, provider fallback in the gateway, distributed tracing, per-tenant usage counters and a `/usage` endpoint, a Redis token-bucket rate limiter, a reranker, guardrails, and an object store for uploads. The design leaves room for them (the generation step sits behind one function, the queue carries only IDs, the gateway is a separate service), but none is built or claimed.
 
 ## Deployment notes (Render + Supabase)
 
