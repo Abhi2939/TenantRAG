@@ -48,18 +48,19 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - .env            # provides GROQ_API_KEY and any other settings
+      - .env
     environment:
       # Restricted role, so row-level security applies.
       DATABASE_URL: postgresql://tenantrag_app:${APP_ROLE_PASSWORD:-localdevpass123}@db:5432/tenantrag
       # Empty = no startup migration; the setup service does it.
       ADMIN_DATABASE_URL: ""
+      REDIS_URL: redis://redis:6379/0
     volumes:
-      # Keep the downloaded embedding model between rebuilds.
-      # If your embed.py caches elsewhere, adjust this path.
       - modelcache:/root/.cache
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       setup:
         condition: service_completed_successfully
