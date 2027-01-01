@@ -18,4 +18,6 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 1024
     groq_api_key: str = ""
 
+    redis_url: str = "redis://localhost:6379/0"
+
 settings = Settings()
