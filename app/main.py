@@ -5,11 +5,11 @@ from contextlib import asynccontextmanager
 import groq
 from fastapi import FastAPI, File, HTTPException, UploadFile,Depends
 
-from app.db import close_pool, init_db
+from app.db import close_pool, init_db, get_job
 from app.generate import generate
 from app.ingest import ingest_document, load_text
 from app.retrieve import retrieve
-from app.schemas import IngestResponse,QueryRequest,QueryResponse
+from app.schemas import IngestResponse,QueryRequest,QueryResponse,JobResponse
 from app.auth import require_tenant
 from app.config import settings
 
@@ -61,4 +61,14 @@ def query(req:QueryRequest,
     except groq.APIError as e:
         raise HTTPException(status_code=502,detail=f"LLM provider error: {e}")
     return QueryResponse(answer=answer,sources=chunks)
+
+@app.get("/jobs/{job_id}", response_model=JobResponse)
+def job_status(
+    job_id: int,
+    tenant_id: int = Depends(require_tenant),
+) -> JobResponse:
+    job = get_job(tenant_id, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    return job
 

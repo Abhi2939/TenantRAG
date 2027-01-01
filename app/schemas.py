@@ -1,5 +1,6 @@
 
 from pydantic import BaseModel,Field
+from datetime import datetime
 
 
 class IngestResponse(BaseModel):
@@ -22,3 +23,13 @@ class Source(BaseModel):
 class QueryResponse(BaseModel):
     answer: str
     sources: list[Source]
+
+class JobResponse(BaseModel):
+    id: int
+    status: str
+    filename: str
+    error: str | None = None
+    chunk_count: int | None = None
+    document_id: int | None = None
+    created_at: datetime
+    finished_at: datetime | None = None
