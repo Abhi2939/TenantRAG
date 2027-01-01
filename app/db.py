@@ -139,9 +139,31 @@ def init_db() -> None:
             """
         )
 
+        # --- Phase 3: async ingestion jobs ---
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                id          BIGSERIAL PRIMARY KEY,
+                tenant_id   BIGINT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+                status      TEXT NOT NULL DEFAULT 'queued',
+                filename    TEXT NOT NULL,
+                file_bytes  BYTEA,
+                error       TEXT,
+                chunk_count INT,
+                document_id BIGINT REFERENCES documents(id) ON DELETE SET NULL,
+                attempts    INT NOT NULL DEFAULT 0,
+                created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+                started_at  TIMESTAMPTZ,
+                finished_at TIMESTAMPTZ,
+                CHECK (status IN ('queued', 'running', 'succeeded', 'failed'))
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS jobs_tenant_idx ON jobs(tenant_id)")
+
         # --- Row-level security: a row is visible only to its own tenant ---
         # No tenant set -> nullif gives NULL -> comparison is never true -> zero rows (fail closed).
-        for table in ("documents", "chunks"):
+        for table in ("documents", "chunks", "jobs"):
             conn.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
             conn.execute(f"DROP POLICY IF EXISTS tenant_isolation ON {table}")
             conn.execute(
