@@ -3,64 +3,60 @@
 from contextlib import asynccontextmanager
 
 import groq
-from fastapi import FastAPI, File, HTTPException, UploadFile,Depends
+import redis
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 
-from app.db import close_pool, init_db, get_job
-from app.generate import generate
-from app.ingest import ingest_document, load_text
-from app.retrieve import retrieve
-from app.schemas import IngestResponse,QueryRequest,QueryResponse,JobResponse
 from app.auth import require_tenant
 from app.config import settings
+from app.db import close_pool, create_job, get_job, init_db
+from app.generate import generate
+from app.ingest import SUPPORTED
+from app.jobqueue import enqueue_job
+from app.retrieve import retrieve
+from app.schemas import JobAccepted, JobResponse, QueryRequest, QueryResponse
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB: files are stored in Postgres for now
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if settings.admin_database_url: 
+    if settings.admin_database_url:
         init_db()
     yield
     close_pool()
 
 
-app = FastAPI(title="TenantRAG",lifespan=lifespan)
+app = FastAPI(title="TenantRAG", lifespan=lifespan)
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"status":"ok"}
+    return {"status": "ok"}
 
-@app.post("/ingest",response_model=IngestResponse)
-def ingest(file:UploadFile= File(...),
-           tenant_id: int = Depends(require_tenant),
-           ) -> IngestResponse:
 
-    name = file.filename or "uplaod.txt"
-    data = file.file.read()
+@app.post("/ingest", response_model=JobAccepted, status_code=202)
+def ingest(
+    file: UploadFile = File(...),
+    tenant_id: int = Depends(require_tenant),
+) -> JobAccepted:
+    name = file.filename or "upload.txt"
+    if not name.lower().endswith(SUPPORTED):
+        raise HTTPException(status_code=400, detail=f"Unsupported file type. Use one of {SUPPORTED}")
 
+    data = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File too large (10 MB limit)")
+
+    job_id = create_job(tenant_id, name, data)
     try:
-        text = load_text(name,data)
-        doc_id, n_chunks = ingest_document(name,text,tenant_id=tenant_id)
+        enqueue_job(tenant_id, job_id)
+    except redis.RedisError:
+        # The job is saved in Postgres as 'queued'; a later sweep can re-queue it.
+        raise HTTPException(status_code=503, detail=f"Queue unavailable; job {job_id} was saved")
+    return JobAccepted(job_id=job_id, status="queued")
 
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    return IngestResponse(document_id=doc_id,source=name,chunks=n_chunks)
-
-@app.post("/query",response_model=QueryResponse)
-def query(req:QueryRequest,
-          tenant_id: int = Depends(require_tenant),
-          ) -> QueryResponse:
-    
-    chunks = retrieve(req.question,tenant_id=tenant_id,k=req.top_k)
-
-    try:
-        answer = generate(req.question, chunks)
-
-    except RuntimeError as e:
-        raise HTTPException(status_code=503,detail=str(e))
-
-    except groq.APIError as e:
-        raise HTTPException(status_code=502,detail=f"LLM provider error: {e}")
-    return QueryResponse(answer=answer,sources=chunks)
 
 @app.get("/jobs/{job_id}", response_model=JobResponse)
 def job_status(
@@ -72,3 +68,18 @@ def job_status(
         raise HTTPException(status_code=404, detail="job not found")
     return job
 
+
+@app.post("/query", response_model=QueryResponse)
+def query(
+    req: QueryRequest,
+    tenant_id: int = Depends(require_tenant),
+) -> QueryResponse:
+    chunks = retrieve(req.question, tenant_id=tenant_id, k=req.top_k)
+
+    try:
+        answer = generate(req.question, chunks)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except groq.APIError as e:
+        raise HTTPException(status_code=502, detail=f"LLM provider error: {e}")
+    return QueryResponse(answer=answer, sources=chunks)

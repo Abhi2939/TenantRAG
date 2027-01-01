@@ -33,3 +33,7 @@ class JobResponse(BaseModel):
     document_id: int | None = None
     created_at: datetime
     finished_at: datetime | None = None
+
+class JobAccepted(BaseModel):
+    job_id: int
+    status: str
