@@ -2,9 +2,14 @@
 
 App level:      retrieve() and the API only ever return the caller's own chunks.
 Database level: Postgres enforces isolation by itself, as the restricted app role.
+Phase 3:        the same holds for ingestion jobs (GET /jobs/{id}, RLS on jobs).
 
 Runs against the LOCAL Docker database only. Creates two throwaway tenants and
-deletes them (cascading to their documents, chunks and keys) at the end.
+deletes them (cascading to their documents, chunks, jobs and keys) at the end.
+
+NOTE: stop the worker (python -m app.worker) while these tests run. The ingest
+test runs process_job() itself, and a live worker could claim the job first.
+Redis must be up, because POST /ingest still enqueues a message.
 """
 import os
 import uuid
@@ -17,10 +22,11 @@ from fastapi.testclient import TestClient
 
 import app.main as main_mod
 from app.config import settings
-from app.db import admin_connection, close_pool, connection, tenant_connection
+from app.db import admin_connection, close_pool, connection, create_job, tenant_connection
 from app.ingest import ingest_document
 from app.keys import generate_key, hash_key, key_prefix
 from app.retrieve import retrieve
+from app.worker import process_job
 
 DOC_A = (
     "Alpha Corp vault policy. The vault access code is ALPHA-7731. "
@@ -65,7 +71,7 @@ def tenants(_local_only):
     a = _make_tenant("a", DOC_A)
     b = _make_tenant("b", DOC_B)
     yield a, b
-    with admin_connection() as conn:  # cascades to api_keys, documents, chunks
+    with admin_connection() as conn:  # cascades to api_keys, documents, chunks, jobs
         conn.execute("DELETE FROM tenants WHERE id IN (%s, %s)", (a.id, b.id))
     close_pool()
 
@@ -139,14 +145,33 @@ def test_document_ingested_through_api_is_invisible_to_other_tenant(tenants, cli
         files={"file": ("a-extra.md", b"The launch codename is ZULU-9090.", "text/markdown")},
         headers=_bearer(a),
     )
-    assert r.status_code == 200
-    extra_doc = r.json()["document_id"]
+    assert r.status_code == 202
+    job_id = r.json()["job_id"]
+
+    # No worker runs during tests, so do the worker's job here.
+    process_job(a.id, job_id)
+
+    j = client.get(f"/jobs/{job_id}", headers=_bearer(a))
+    assert j.status_code == 200
+    assert j.json()["status"] == "succeeded"
+    extra_doc = j.json()["document_id"]
     a.doc_ids.add(extra_doc)
 
     mine = client.post("/query", json={"question": "launch codename ZULU-9090", "top_k": 10}, headers=_bearer(a))
     theirs = client.post("/query", json={"question": "launch codename ZULU-9090", "top_k": 10}, headers=_bearer(b))
     assert any("ZULU-9090" in s["text"] for s in mine.json()["sources"])
     assert not any("ZULU-9090" in s["text"] for s in theirs.json()["sources"])
+
+    # The other tenant cannot see the job either: same answer as "does not exist".
+    other = client.get(f"/jobs/{job_id}", headers=_bearer(b))
+    assert other.status_code == 404
+
+
+def test_job_status_needs_a_valid_key(tenants, client):
+    a, _ = tenants
+    job_id = create_job(a.id, "x.md", b"hello")
+    assert client.get(f"/jobs/{job_id}").status_code == 401
+    assert client.get(f"/jobs/{job_id}", headers={"Authorization": "Bearer nope"}).status_code == 401
 
 
 # ---------------- database level (connected as the restricted app role) ----------------
@@ -157,7 +182,7 @@ def test_app_connection_really_is_restricted():
             "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
         ).fetchone()
         owner_is_me = conn.execute(
-            "SELECT count(*) FROM pg_tables WHERE tablename IN ('documents','chunks') "
+            "SELECT count(*) FROM pg_tables WHERE tablename IN ('documents','chunks','jobs') "
             "AND tableowner = current_user"
         ).fetchone()[0]
     assert not sup and not byp, "app role must not bypass RLS"
@@ -173,6 +198,7 @@ def test_no_tenant_set_returns_zero_rows(tenants):
     with connection() as conn:
         assert conn.execute("SELECT count(*) FROM documents").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
 
 
 def test_tenant_context_sees_only_its_own_rows(tenants):
@@ -183,6 +209,23 @@ def test_tenant_context_sees_only_its_own_rows(tenants):
         # asking for the other tenant's rows explicitly still returns nothing
         assert conn.execute("SELECT count(*) FROM chunks WHERE tenant_id = %s", (b.id,)).fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM documents WHERE tenant_id = %s", (b.id,)).fetchone()[0] == 0
+
+
+def test_jobs_are_isolated_by_row_level_security(tenants):
+    a, b = tenants
+    job_id = create_job(a.id, "secret-a.md", b"for tenant a only")
+    with tenant_connection(a.id) as conn:
+        assert conn.execute("SELECT count(*) FROM jobs WHERE id = %s", (job_id,)).fetchone()[0] == 1
+    with tenant_connection(b.id) as conn:
+        assert conn.execute("SELECT count(*) FROM jobs WHERE id = %s", (job_id,)).fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM jobs WHERE tenant_id = %s", (a.id,)).fetchone()[0] == 0
+
+
+def test_cannot_insert_a_job_for_another_tenant(tenants):
+    a, b = tenants
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with tenant_connection(a.id) as conn:
+            conn.execute("INSERT INTO jobs (tenant_id, filename) VALUES (%s, 'evil.md')", (b.id,))
 
 
 def test_cannot_insert_a_document_for_another_tenant(tenants):
