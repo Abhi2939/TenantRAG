@@ -2,7 +2,7 @@
 
 A multi-tenant RAG platform where each tenant uploads documents and queries them, can optionally fine-tune its own LoRA adapter, and is served from a shared base model. Built as a personal project to learn system design: multi-tenancy, queues and workers, fine-tuning, and model serving.
 
-**Live demo:** [https://tenantrag.onrender.com/docs](https://tenantrag.onrender.com/docs) (Swagger UI; free instance, so the first request after idle takes about a minute). `/ingest` and `/query` need an API key; see [Architecture](#architecture-target).
+**Live demo:** [https://tenantrag.onrender.com/docs](https://tenantrag.onrender.com/docs) (Swagger UI; free instance, so the first request after idle takes about a minute). `/ingest` and `/query` need an API key, issued by the project owner.
 
 ## Why this project
 
@@ -44,7 +44,7 @@ Solid boxes are built; dashed boxes are planned for Phases 3 to 5. API-key auth 
 |---|---|---|
 | 1 | Single-tenant RAG: `/ingest`, `/query`, eval set, Docker, Render deploy | Complete |
 | 2 | Multi-tenancy: API-key auth, tenant-scoped data, row-level security, isolation tests | Complete (deployed) |
-| 3 | Async ingestion: Redis queue, workers, basic observability | Planned |
+| 3 | Async ingestion: Redis queue, workers, basic observability | In progress (design done, see [phase3.md](phase3.md)) |
 | 4 | Per-tenant LoRA fine-tuning: manual run first, then pipeline; RAG vs RAG + adapter | Planned |
 | 5 | Serving and scale: multi-LoRA serving, rate limits, caching, load testing, write-up | Planned |
 | Gateway (Go) | Part 1: `/health`, reverse proxy to `/ingest` and `/query`, request IDs, logging, upstream timeouts. Part 2: edge checks, rate limit, usage counters | Part 1 done (local); part 2 planned |
@@ -66,6 +66,16 @@ Solid boxes are built; dashed boxes are planned for Phases 3 to 5. API-key auth 
 - [x] Leak tests at the app level and the database level
 - [x] Per-tenant eval: `default` tenant matches the Phase 1 baseline
 - [x] Deploy: migrations out of app startup, restricted role on Supabase, leak tests passing against the deployed database, keys working on the live URL
+
+### Phase 3 checklist
+- [x] Full-stack `docker compose up --build` works with the restricted role (one-shot `setup` service)
+- [x] Design: job states, `jobs` table, file storage, failure handling ([phase3.md](phase3.md))
+- [ ] `jobs` table with row-level security (migration in `db.py`)
+- [ ] Redis in Docker Compose
+- [ ] `POST /ingest` returns 202 and a job ID; `GET /jobs/{id}` returns the status
+- [ ] Worker: atomic write (document, chunks and status in one transaction), lease for dead workers, retries
+- [ ] Tests: a job succeeds, a killed worker leaves no chunks, a tenant cannot see another tenant's jobs
+- [ ] Decide where the worker runs on free Render
 
 ### Gateway checklist
 - [x] Milestone 1: `GET /health`, port from `PORT`, JSON request logging (method, path, duration), graceful shutdown on Ctrl+C or SIGTERM
@@ -112,7 +122,7 @@ Phase 2 needs two database logins (owner for migrations, restricted role for the
 ```bash
 cp .env.example .env                 # add your GROQ_API_KEY and the two database URLs below
 docker compose up -d db              # Postgres + pgvector (published on host port 5433)
-python -m scripts.setup_app_role     # runs the migration and creates the restricted role (prompts for its password)
+python -m scripts.setup_app_role     # runs the migration and creates the restricted role (prompts for its password, or reads APP_ROLE_PASSWORD)
 python -m scripts.create_tenant "Acme Corp"      # prints an API key once; only its hash is stored
 uvicorn app.main:app --reload
 ```
@@ -138,7 +148,7 @@ Ingest one file at a time; ingesting the same file twice duplicates its chunks a
 
 The app only runs migrations at startup when `ADMIN_DATABASE_URL` is set (local convenience). In production that variable is never set, and migrations run as a separate step with `python -m scripts.migrate`.
 
-The full-stack `docker compose up --build` path from Phase 1 has not been updated for the Phase 2 environment variables yet. The gateway is not part of Docker Compose yet.
+**Full stack in Docker.** `docker compose up --build` runs everything: the database, a one-shot `setup` service that runs the migration and creates the restricted role (local dev password `localdevpass123`, or whatever `APP_ROLE_PASSWORD` is set to), and the API, which waits for `setup` and then connects as the restricted role so row-level security applies. Compose overrides `DATABASE_URL` and `ADMIN_DATABASE_URL` for these services, so the values in `.env` (which may point at Supabase or at `localhost`) are not used inside the containers. The gateway is not part of Docker Compose yet.
 
 ## Gateway (Go)
 
@@ -199,6 +209,8 @@ sql/init.sql     # pgvector extension and Phase 1 schema (the Phase 2 migration 
 data/docs/       # eval corpus (Harbor docs)
 docs/            # architecture diagram (architecture.svg)
 tests/           # test_keys.py, test_auth.py, test_leaks.py, ...
+docker-compose.yml  # db, one-shot setup (migration + restricted role), api
+phase3.md        # design for async ingestion
 ```
 
 ## Decisions log
@@ -226,6 +238,11 @@ tests/           # test_keys.py, test_auth.py, test_leaks.py, ...
 | Request IDs | Always generated by the gateway, never trusted from the client | A client cannot forge or reuse an ID to confuse the logs |
 | Middleware scope | Wrap the whole router, not individual routes | Logs 404 and 405 too; wrapping per route logged 1 of 3 test requests |
 | Upstream timeout | `ResponseHeaderTimeout` of 60 s on a cloned default transport; 504 on timeout, 502 otherwise | A hung backend must not hold connections forever; 60 s covers a Render cold start; cloning keeps the default dial timeouts and connection pooling |
+| Compose setup | One-shot `setup` service runs the migration and creates the restricted role; `api` waits for it and connects as that role | The Compose stack must exercise row-level security; a superuser connection would skip it silently |
+| Job status (Phase 3 design) | Job records in Postgres; Redis holds only job IDs | Free Redis is in-memory; Postgres survives restarts |
+| Upload storage (Phase 3 design) | File bytes in Postgres with a size cap for now; MinIO in Phase 4 | No new service yet; known limit: database bloat |
+| Job write (Phase 3 design) | Document, chunks and the `succeeded` update in one transaction | A killed worker leaves nothing behind, so a retry cannot duplicate chunks |
+| Dead workers (Phase 3 design) | A job `running` longer than a limit goes back to `queued`; `failed` after 3 attempts | A crashed worker never finishes its job |
 
 ## Evaluation
 
