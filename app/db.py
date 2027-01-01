@@ -244,6 +244,25 @@ def claim_job(tenant_id: int, job_id: int) -> dict | None:
         return None
     return {"filename": row[0], "file_bytes": bytes(row[1])}
 
+def finish_job(conn, job_id: int, document_id: int, chunk_count: int) -> None:
+    """Mark a job succeeded on the CALLER's connection, so it commits together
+    with the document and chunks."""
+    conn.execute(
+        "UPDATE jobs SET status = 'succeeded', document_id = %s, chunk_count = %s, "
+        "finished_at = now(), file_bytes = NULL, error = NULL WHERE id = %s",
+        (document_id, chunk_count, job_id),
+    )
+
+
+def fail_job(tenant_id: int, job_id: int, error: str) -> None:
+    """Mark a job failed in its own transaction."""
+    with tenant_connection(tenant_id) as conn:
+        conn.execute(
+            "UPDATE jobs SET status = 'failed', error = %s, finished_at = now(), "
+            "file_bytes = NULL WHERE id = %s",
+            (error[:1000], job_id),
+        )
+
 
 def close_pool() -> None:
     global _pool
