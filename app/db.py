@@ -228,6 +228,22 @@ def get_job(tenant_id: int, job_id: int) -> dict | None:
         return None
     return dict(zip(_JOB_COLUMNS, row))
 
+def claim_job(tenant_id: int, job_id: int) -> dict | None:
+    """Mark a queued job as running and return its file, or None if it can't be claimed."""
+    with tenant_connection(tenant_id) as conn:
+        row = conn.execute(
+            """
+            UPDATE jobs
+               SET status = 'running', started_at = now(), attempts = attempts + 1
+             WHERE id = %s AND status = 'queued'
+         RETURNING filename, file_bytes
+            """,
+            (job_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {"filename": row[0], "file_bytes": bytes(row[1])}
+
 
 def close_pool() -> None:
     global _pool
